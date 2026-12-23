@@ -1,0 +1,5 @@
+node_modules/
+.DS_Store
+# personal data never belongs in this repository
+*backup*.json
+*start*.json

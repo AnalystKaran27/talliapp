@@ -1,6 +1,6 @@
 // Caches the empty app so it opens offline. Entered numbers never pass through here.
-const CACHE = 'tally-shell-1';
-const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'tally-shell-2';
+const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'scene.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => e.waitUntil(
   caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())));

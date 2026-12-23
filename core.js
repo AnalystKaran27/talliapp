@@ -1,7 +1,7 @@
 // Pure logic: no DOM, no storage. All money is integer cents.
 // Balances are never stored. They are the sum of the entries, so they can't drift.
 
-export const VERSION = 1;
+export const VERSION = 2;
 export const KINDS = { invest: 'Investments', cash: 'Cash', debt: 'Debt' };
 
 let n = 0;
@@ -44,9 +44,18 @@ export const compact = c => {
 /* ---------- state ---------- */
 export const emptyState = () => ({
   app: 'tally', v: VERSION, accounts: [], entries: [], goal: { amount: 5000000, date: '' },
-  milestones: [], rules: [], cats: [], spend: {}, saveTarget: 0, growth: 0, extras: [],
-  settings: { hide: false, every: 14, lastCheckin: '', lastBackup: '' },
+  milestones: [], rules: [], cats: [], spend: {}, log: [], saveTarget: 0, growth: 0, extras: [], payday: null,
+  settings: { name: '', hide: false, every: 14, lastCheckin: '', lastBackup: '', lastPayday: '', spendStart: '', payFrom: '' },
 });
+
+// Files from version 1 have no icons and don't say which categories are bills, so go by the name.
+const GUESS = [
+  [/coffee|caf/i, '☕'], [/deliver|takeout/i, '🛵'], [/din(e|ing)|restaurant|eating|lunch/i, '🍜'], [/grocer|vending|food/i, '🛒'],
+  [/transit|ride|uber|taxi|bus\b/i, '🚌'], [/gas\b|fuel|car\b|parking/i, '🚗'], [/shop|gift|cloth|fun|entertain/i, '🛍️'],
+  [/travel|visa|flight|trip/i, '✈️', 1], [/util|phone|internet|power|hydro/i, '💡', 1], [/health|fitness|gym|medic|admin/i, '💪', 1],
+  [/subscri|stream/i, '📺', 1], [/rent|hous|insur/i, '🏠', 1], [/cash|withdraw/i, '💵'],
+];
+export const guessCat = name => { const g = GUESS.find(([re]) => re.test(name)); return { icon: g ? g[1] : '✨', bill: !!(g && g[2]) }; };
 
 // Everything read from a file or from storage goes through here.
 export function sanitize(raw) {
@@ -75,18 +84,32 @@ export function sanitize(raw) {
     accounts: arr(r.accounts).filter(a => ids.has(a)), amount: pos(r.amount),
     from: validDate(r.from) ? r.from : '', to: validDate(r.to) ? r.to : '',
   })).filter(r => r.accounts.length);
-  s.cats = arr(raw.cats).map(c => ({ id: id(c.id), name: str(c.name) || 'Category', target: pos(c.target) }));
+  s.cats = arr(raw.cats).map(c => {
+    const name = str(c.name) || 'Category', g = guessCat(name);
+    return { id: id(c.id), name, target: pos(c.target), icon: str(c.icon, 16) || g.icon, bill: typeof c.bill === 'boolean' ? c.bill : g.bill };
+  });
   const cids = new Set(s.cats.map(c => c.id));
   for (const [m, o] of Object.entries(raw.spend || {})) {
     if (!validMonth(m) || !o || typeof o !== 'object') continue;
     s.spend[m] = {};
     for (const [c, v] of Object.entries(o)) if (cids.has(c)) s.spend[m][c] = int(v);
   }
+  const eids = new Set(s.entries.map(e => e.id));
+  for (const l of arr(raw.log)) if (validDate(l.date) && cids.has(l.cat) && Number.isFinite(l.amount)) {
+    s.log.push({ id: id(l.id), ts: int(l.ts), date: l.date, cat: l.cat, amount: int(l.amount), note: str(l.note, 200), entry: eids.has(l.entry) ? l.entry : '' });
+  }
+  const p = raw.payday;
+  if (p && validDate(p.date) && ids.has(p.account)) {
+    s.payday = { date: p.date, every: [7, 14, 28].includes(p.every) ? p.every : 14, amount: pos(p.amount), account: p.account, keep: pos(p.keep), to: ids.has(p.to) && p.to !== p.account ? p.to : '', from: validDate(p.from) ? p.from : '' };
+  }
   s.saveTarget = pos(raw.saveTarget);
   s.growth = Math.min(30, Math.max(-30, Number(raw.growth) || 0));
   s.extras = arr(raw.extras).map(x => ({ id: id(x.id), name: str(x.name) || 'One-time money', amount: int(x.amount), month: validMonth(x.month) ? x.month : ym(iso()), done: !!x.done }));
   const t = raw.settings || {};
-  s.settings = { hide: !!t.hide, every: Math.min(90, Math.max(1, int(t.every, 14))), lastCheckin: validDate(t.lastCheckin) ? t.lastCheckin : '', lastBackup: validDate(t.lastBackup) ? t.lastBackup : '' };
+  const vd = x => (validDate(x) ? x : '');
+  s.settings = { name: str(t.name, 40), hide: !!t.hide, every: Math.min(90, Math.max(1, int(t.every, 14))), lastCheckin: vd(t.lastCheckin), lastBackup: vd(t.lastBackup), lastPayday: vd(t.lastPayday), spendStart: vd(t.spendStart), payFrom: ids.has(t.payFrom) ? t.payFrom : '' };
+  const months = Object.keys(s.spend).sort(); // older files have monthly totals but no start date
+  if (!s.settings.spendStart && months.length) s.settings.spendStart = months[0] + '-01';
   return s;
 }
 
@@ -115,9 +138,10 @@ export function balances(s, upTo) {
 export const total = (s, upTo) => Object.values(balances(s, upTo)).reduce((x, y) => x + y, 0);
 export const firstDate = s => s.entries.reduce((m, e) => (!m || e.date < m ? e.date : m), '');
 
-export function series(s, today = iso()) {
+// Net worth over time, or one account's balance if an id is given.
+export function series(s, today = iso(), only) {
   const by = {};
-  for (const e of s.entries) by[e.date] = (by[e.date] || 0) + e.parts.reduce((x, p) => x + p.d, 0);
+  for (const e of s.entries) for (const p of e.parts) if (!only || p.a === only) by[e.date] = (by[e.date] || 0) + p.d;
   let t = 0;
   const out = Object.keys(by).sort().map(d => ({ date: d, value: (t += by[d]) }));
   if (out.length && out.at(-1).date < today) out.push({ date: today, value: t });
@@ -199,10 +223,62 @@ export function ruleStatus(s, r) {
   return { value: v, ok: v <= r.amount, frac: r.amount ? Math.min(1, v / r.amount) : 1 };
 }
 
+/* ---------- spending ---------- */
+const sum = a => a.reduce((x, y) => x + y, 0);
+const daysIn = m => +monthEnd(m).slice(8);
+export const logged = (s, m, cat) => sum(s.log.filter(l => ym(l.date) === m && l.cat === cat).map(l => l.amount));
 export function spending(s, m) {
   const o = s.spend[m] || {};
-  const rows = s.cats.map(c => ({ ...c, spent: o[c.id] || 0 }));
-  return { rows, spent: rows.reduce((t, r) => t + r.spent, 0), target: rows.reduce((t, r) => t + r.target, 0) };
+  const rows = s.cats.map(c => ({ ...c, spent: (o[c.id] || 0) + logged(s, m, c.id) }));
+  return { rows, spent: sum(rows.map(r => r.spent)), target: sum(rows.map(r => r.target)) };
+}
+export const daySpend = (s, d) => {
+  const bill = new Set(s.cats.filter(c => c.bill).map(c => c.id)), l = s.log.filter(x => x.date === d);
+  return { all: sum(l.map(x => x.amount)), everyday: sum(l.filter(x => !bill.has(x.cat)).map(x => x.amount)) };
+};
+// What's left to spend today: this month's everyday money, minus what's gone, shared over the days left.
+// Bills are left out. In the month tracking starts, only the days from then on count.
+export function daily(s, today = iso()) {
+  const m = ym(today), n = daysIn(m), d = +today.slice(8), first = s.settings.spendStart || today;
+  const from = ym(first) === m ? +first.slice(8) : 1;
+  const rows = spending(s, m).rows.filter(c => !c.bill), target = sum(rows.map(c => c.target));
+  const budget = Math.round(target * (n - from + 1) / n), spent = sum(rows.map(c => c.spent)), now = daySpend(s, today).everyday;
+  const allow = Math.max(0, Math.round((budget - (spent - now)) / (n - d + 1)));
+  return { target, budget, spent, now, allow, left: allow - now, monthLeft: budget - spent, days: n - d + 1, next: d < n ? Math.max(0, Math.round((budget - spent) / (n - d))) : null };
+}
+export function week(s, today = iso()) {
+  const t = dayNum(today), mon = t - ((t + 3) % 7); // day 0 was a Thursday
+  return Array.from({ length: 7 }, (_, i) => { const date = fromDayNum(mon + i); return { date, spent: daySpend(s, date).everyday, future: date > today }; });
+}
+// Share of everyday spending that lands on Saturday and Sunday. Null until there's enough to go on.
+export function weekendShare(s, m) {
+  const bill = new Set(s.cats.filter(c => c.bill).map(c => c.id)), l = s.log.filter(x => ym(x.date) === m && !bill.has(x.cat)), t = sum(l.map(x => x.amount));
+  if (l.length < 8 || t <= 0) return null;
+  return sum(l.filter(x => [2, 3].includes(dayNum(x.date) % 7)).map(x => x.amount)) / t;
+}
+
+/* ---------- payday ---------- */
+export function nextPayday(s, today = iso()) {
+  const p = s.payday; if (!p) return null;
+  let d = dayNum(p.date); const t = dayNum(today);
+  if (d < t) d += Math.ceil((t - d) / p.every) * p.every;
+  // A payday that wasn't recorded stays up for five more days.
+  const prev = d - p.every;
+  if (prev >= dayNum(p.date) && t - prev <= 5 && fromDayNum(prev) > s.settings.lastPayday) d = prev;
+  if (fromDayNum(d) === s.settings.lastPayday) d += p.every;
+  return { date: fromDayNum(d), days: d - t };
+}
+// How much can leave the pay account, given what's in it and what's still owed on cards.
+export function sweep(s, balance, owed, today = iso()) {
+  const p = s.payday, spare = Math.max(0, balance - owed - p.keep);
+  const room = s.rules.filter(r => r.type === 'contribute' && r.accounts.includes(p.to) && !r.accounts.includes(p.account) && (!r.from || r.from <= today) && (!r.to || r.to >= today)).map(r => Math.max(0, r.amount - ruleStatus(s, r).value));
+  const wait = !!p.from && today < p.from, max = room.length ? Math.min(...room) : Infinity;
+  return { spare, move: wait || !p.to ? 0 : Math.min(spare, max), wait, capped: spare > max };
+}
+// Months sooner for an extra amount saved each month.
+export function sooner(s, extra, today = iso()) {
+  const a = project(s, { today }), b = project(s, { save: s.saveTarget + extra, today });
+  return a.hit && b.hit ? a.points.length - b.points.length : null;
 }
 
 /* ---------- made-up sample ---------- */
@@ -226,10 +302,17 @@ export function sample(today = iso()) {
     { id: 'r1', name: 'Keep in chequing', type: 'atleast', accounts: ['chq'], amount: 300000, from: '', to: '' },
     { id: 'r2', name: 'Contribution room', type: 'contribute', accounts: ['idx', 'icash'], amount: 700000, from: d(-5, '01'), to: '' },
   ];
-  s.cats = [['Groceries', 32000], ['Dining out', 12000], ['Coffee', 4500], ['Transit', 9000], ['Fun', 10000]].map(([name, target], i) => ({ id: 'c' + i, name, target }));
-  s.spend = { [m(-1)]: { c0: 30100, c1: 14300, c2: 4100, c3: 8800, c4: 7600 }, [m(0)]: { c0: 21400, c1: 13150, c2: 2600, c3: 6100, c4: 4000 } };
+  s.cats = [['Groceries', 32000], ['Dining out', 12000], ['Coffee', 4500], ['Transit', 9000], ['Fun', 10000], ['Phone', 5500], ['Subscriptions', 2500]].map(([name, target], i) => ({ id: 'c' + i, name, target, ...guessCat(name) }));
+  s.spend = { [m(-2)]: { c0: 33800, c1: 9900, c2: 5200, c3: 8300, c4: 12100, c5: 5500, c6: 2500 }, [m(-1)]: { c0: 30100, c1: 14300, c2: 4100, c3: 8800, c4: 7600, c5: 5500, c6: 2500 } };
+  [6400, 0, 1375, 2850, 575, 0, 4120, 1890, 640, 3300, 0, 2260, 525, 1480, 5150, 0, 980, 3675, 610, 1240, 0, 2790, 550, 1830, 0, 4400, 700, 1500, 0, 900, 1200].forEach((amount, i) => {
+    const date = `${m(0)}-${String(i + 1).padStart(2, '0')}`;
+    if (amount && date <= today) s.log.push({ id: 'l' + i, ts: i, date, cat: amount < 800 ? 'c2' : 'c' + [0, 1, 3, 4][i % 4], amount, note: '', entry: '' });
+  });
+  if (today.slice(8) > '05') s.log.push({ id: 'lb', ts: 99, date: d(0, '05'), cat: 'c5', amount: 5500, note: '', entry: '' });
+  s.payday = { date: fromDayNum(dayNum(today) + 2), every: 14, amount: 160000, account: 'chq', keep: 350000, to: 'idx', from: '' };
+  s.settings.name = 'Sam'; s.settings.spendStart = d(-2, '01');
   s.saveTarget = 95000; s.growth = 5;
   s.extras = [{ id: 'x1', name: 'Tax refund', amount: 120000, month: m(3), done: false }];
-  s.settings.lastCheckin = d(-1, '28');
+  s.settings.lastCheckin = fromDayNum(dayNum(today) - 9);
   return s;
 }
